@@ -34,8 +34,8 @@ export class EncodeHorizGenerator {
 
         let assignStr = "";
         for (let f = 0; f < maxLFreq; f++) {
-            const prefix = f ? `${f} * ` : "";
-            assignStr += /*ts*/ `\n        if (nx_l > ${f}) rowSumsL[${prefix}h + y] = s${f} * ENC_L_NORM;`;
+            const offset = f ? `${f} * h + ` : "";
+            assignStr += /*ts*/ `\n        if (nx_l > ${f}) rowSumsL[${offset}y] = s${f} * ENC_L_NORM;`;
         }
 
         return /*ts*/ `
@@ -102,8 +102,8 @@ ${assignStr}
 
         let assignStr = "";
         for (let f = 0; f < maxChromaFreq; f++) {
-            const prefix = f ? `${f} * ` : "";
-            assignStr += /*ts*/ `\n        if (nx_l > ${f}) {\n          rowSumsP[${prefix}h + y] = sp${f} * ENC_P_NORM;\n          rowSumsQ[${prefix}h + y] = sq${f} * ENC_Q_NORM;\n        }`;
+            const offset = f ? `${f} * h + ` : "";
+            assignStr += /*ts*/ `\n        if (nx_l > ${f}) {\n          rowSumsP[${offset}y] = sp${f} * ENC_P_NORM;\n          rowSumsQ[${offset}y] = sq${f} * ENC_Q_NORM;\n        }`;
         }
 
         let initVars = [];

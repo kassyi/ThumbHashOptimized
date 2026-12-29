@@ -68,6 +68,8 @@ const DEC_PQ_AC_BOOST = 1.25;
 const DEC_PQ_AC_NORM = 1.0 / PQ_SCALE_MAX;
 const DEC_A_PRESCALE = 255.0 / ALPHA_MAX;
 const DEC_AC_INPUT_NORM = AC_INPUT_NORM;
+// Uint8ClampedArray rounds to nearest while the reference truncates; this bias makes both agree.
+const DEC_TRUNC_BIAS = -0.5 + 1e-9;
 
 // Optimization (2) – Vectorized Fetch LUT Layout:
 const LUT_ENTRIES = 256;
@@ -115,7 +117,8 @@ const fxTable = new Float64Array(MAX_L_FREQ * MAX_IMG_DIM),  // horizontal cosin
   fyTable = new Float64Array(MAX_L_FREQ * MAX_IMG_DIM);        // vertical cosine LUT   (encoder)
 const rowSumsL = new Float64Array(MAX_L_FREQ * MAX_IMG_DIM), // horizontal DCT partial sums – L channel
   rowSumsP = new Float64Array(MAX_CHROMA_FREQ * MAX_IMG_DIM),     // horizontal DCT partial sums – P channel
-  rowSumsQ = new Float64Array(MAX_CHROMA_FREQ * MAX_IMG_DIM);     // horizontal DCT partial sums – Q channel
+  rowSumsQ = new Float64Array(MAX_CHROMA_FREQ * MAX_IMG_DIM),     // horizontal DCT partial sums – Q channel
+  rowSumsA = new Float64Array(MAX_ALPHA_FREQ * MAX_IMG_DIM);      // horizontal DCT partial sums – alpha channel
 const dFx = new Float64Array(MAX_L_FREQ * MAX_DECODE_DIM),  // horizontal cosine LUT (decoder)
   dFy = new Float64Array(MAX_L_FREQ * MAX_DECODE_DIM);       // vertical   cosine LUT (decoder)
 const tL = new Float64Array(MAX_L_FREQ * MAX_DECODE_DIM * MAX_DECODE_DIM), // horizontal IDCT output – L
@@ -123,13 +126,26 @@ const tL = new Float64Array(MAX_L_FREQ * MAX_DECODE_DIM * MAX_DECODE_DIM), // ho
   tQ = new Float64Array(MAX_CHROMA_FREQ * MAX_DECODE_DIM * MAX_DECODE_DIM);     // horizontal IDCT output – Q
 const dLAc = new Float64Array(MAX_DECODE_DIM),  // unpacked L AC coefficients
   dPAc = new Float64Array(MAX_CHROMA_FREQ * MAX_CHROMA_FREQ),       // unpacked P AC coefficients
-  dQAc = new Float64Array(MAX_CHROMA_FREQ * MAX_CHROMA_FREQ);       // unpacked Q AC coefficients
+  dQAc = new Float64Array(MAX_CHROMA_FREQ * MAX_CHROMA_FREQ),       // unpacked Q AC coefficients
+  dAAc = new Float64Array(MAX_ALPHA_FREQ * MAX_ALPHA_FREQ);         // unpacked alpha AC coefficients
 
 // Optimization (7) – Primitive Memoization:
 // Cache the last image dimensions used to build the cosine LUTs. Comparing
 // plain numbers (w !== lastEW) is JIT-friendly. An earlier version used a
 // string key (`${w},${h}`) which caused heap allocations and GC pauses on
 // every call. These module-level variables eliminate that entirely.
+/**
+ * View the RGBA bytes as little-endian 32-bit words. Copies only when a direct
+ * Uint32Array view is impossible (unaligned buffer) or would have the wrong byte order.
+ */
+function toPixels32(rgba: Uint8Array | Uint8ClampedArray, n: number): Uint32Array {
+  if (isLittleEndian && (rgba.byteOffset & 3) === 0) return new Uint32Array(rgba.buffer, rgba.byteOffset, n);
+  const out = new Uint32Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += RGBA_CHANNELS)
+    out[i] = rgba[j] | (rgba[j + 1] << 8) | (rgba[j + 2] << 16) | (rgba[j + 3] << 24);
+  return out;
+}
+
 let lastEW = 0,
   lastEH = 0,
   lastENX = 0,
@@ -192,6 +208,8 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
    * runtime by ~15 % on typical images.
    */
   rgbaToThumbHash(w: number, h: number, rgba: Uint8Array | Uint8ClampedArray): Uint8Array {
+    // The working buffers are sized for MAX_IMG_DIM; larger input would silently corrupt the hash.
+    if (w > MAX_IMG_DIM || h > MAX_IMG_DIM) throw new Error(`${w}x${h} doesn't fit in ${MAX_IMG_DIM}x${MAX_IMG_DIM}`);
     const numPixels = w * h;
     let hasAlpha = false;
     for (let i = 3, len = numPixels * RGBA_CHANNELS; i < len; i += RGBA_CHANNELS)
@@ -209,26 +227,18 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     // On little-endian hardware (virtually all x86/ARM targets) we overlay a
     // Uint32Array view over the same buffer. One 32-bit load fetches all four
     // RGBA bytes simultaneously, cutting memory-access count by 4×.
-    const rgba32 = isLittleEndian ? new Uint32Array(rgba.buffer, rgba.byteOffset, numPixels) : null;
+    const rgba32 = toPixels32(rgba, numPixels);
 
     if (!hasAlpha) {
       // Fast path for images without alpha: accumulate RGB sums.
       let sr = 0,
         sg = 0,
         sb = 0;
-      if (isLittleEndian && rgba32) {
-        for (let idx = 0; idx < numPixels; idx++) {
-          const p = rgba32[idx];
-          sr += p & 0xff;
-          sg += (p >> 8) & 0xff;
-          sb += (p >> 16) & 0xff;
-        }
-      } else {
-        for (let i = 0; i < numPixels * RGBA_CHANNELS; i += RGBA_CHANNELS) {
-          sr += rgba[i];
-          sg += rgba[i + 1];
-          sb += rgba[i + 2];
-        }
+      for (let idx = 0; idx < numPixels; idx++) {
+        const p = rgba32[idx];
+        sr += p & 0xff;
+        sg += (p >> 8) & 0xff;
+        sb += (p >> 16) & 0xff;
       }
       const n = 1.0 / numPixels;
       avg_r = sr * INV_255 * n;
@@ -243,7 +253,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
       // Alpha‑aware fast path: process four pixels per iteration using Uint32 view.
       // This reduces the number of memory accesses and leverages the CPU's
       // ability to handle 32‑bit operations efficiently.
-      if (isLittleEndian && rgba32) {
+      {
         // Optimization (2) – SWAR (SIMD Within A Register) + 4× manual unrolling:
         let idx = 0;
         while (idx < (numPixels & ~3)) {
@@ -336,8 +346,11 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
         packedLUT[o + LUT_IDX_BG_Q] = avgQ * invA;   // background Q contribution
       }
     }
-    const nx_l = max(1, round(((hasAlpha ? MAX_ALPHA_FREQ : MAX_L_FREQ) * w) / max(w, h))),
-      ny_l = max(1, round(((hasAlpha ? MAX_ALPHA_FREQ : MAX_L_FREQ) * h) / max(w, h)));
+    const lx = max(1, round(((hasAlpha ? MAX_ALPHA_FREQ : MAX_L_FREQ) * w) / max(w, h))),
+      ly = max(1, round(((hasAlpha ? MAX_ALPHA_FREQ : MAX_L_FREQ) * h) / max(w, h)));
+    // The header stores the raw counts; the transform always uses at least 3 per axis.
+    const nx_l = max(3, lx),
+      ny_l = max(3, ly);
 
     if (__PROFILE__) this.encodeProfiler!.record("setupAvg");
 
@@ -389,7 +402,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     // odd-frequency sum — halving the number of cosine multiplications vs. a
     // naive per-pixel approach.
 
-    if (!hasAlpha && isLittleEndian && rgba32) {
+    if (!hasAlpha) {
       // ----------------------------------------------------
       // L Channel Horizontal DCT
       // ----------------------------------------------------
@@ -450,7 +463,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
           s6 += s * fxTable[fxIdx + 6];
         }
 
-        if (nx_l > 0) rowSumsL[h + y] = s0 * ENC_L_NORM;
+        if (nx_l > 0) rowSumsL[y] = s0 * ENC_L_NORM;
         if (nx_l > 1) rowSumsL[1 * h + y] = s1 * ENC_L_NORM;
         if (nx_l > 2) rowSumsL[2 * h + y] = s2 * ENC_L_NORM;
         if (nx_l > 3) rowSumsL[3 * h + y] = s3 * ENC_L_NORM;
@@ -536,8 +549,8 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
         }
 
         if (nx_l > 0) {
-          rowSumsP[h + y] = sp0 * ENC_P_NORM;
-          rowSumsQ[h + y] = sq0 * ENC_Q_NORM;
+          rowSumsP[y] = sp0 * ENC_P_NORM;
+          rowSumsQ[y] = sq0 * ENC_Q_NORM;
         }
         if (nx_l > 1) {
           rowSumsP[1 * h + y] = sp1 * ENC_P_NORM;
@@ -550,6 +563,50 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
       }
 
       if (__PROFILE__) this.encodeProfiler!.record("encodeHorizPQ");
+    } else {
+      // Transparent images: composite each pixel over the average colour (via packedLUT)
+      // and transform L, P, Q and A together, folding symmetric columns.
+      const L = [0, 0, 0, 0, 0], A = [0, 0, 0, 0, 0], P = [0, 0, 0], Q = [0, 0, 0];
+      for (let y = 0; y < h; y++) {
+        L.fill(0); A.fill(0); P.fill(0); Q.fill(0);
+        const start = y * w, end = start + w - 1;
+        for (let x = 0, n = halfW + isOdd; x < n; x++) {
+          const p0 = rgba32[start + x], o0 = (p0 >>> SIMD_ALPHA_SHIFT) & SIMD_ALPHA_MASK, m0 = packedLUT[o0 + LUT_IDX_WEIGHT];
+          const r0 = p0 & 0xff, g0 = (p0 >> 8) & 0xff, b0 = (p0 >> 16) & 0xff;
+          const l0 = (r0 + g0 + b0) * m0 * INV_3 + packedLUT[o0 + LUT_IDX_BG_L],
+            pp0 = ((r0 + g0) * 0.5 - b0) * m0 + packedLUT[o0 + LUT_IDX_BG_P],
+            q0 = (r0 - g0) * m0 + packedLUT[o0 + LUT_IDX_BG_Q],
+            a0 = packedLUT[o0 + LUT_IDX_ALPHA];
+          let l1 = 0, pp1 = 0, q1 = 0, a1 = 0;
+          if (x < halfW) { // the centre column of an odd width has no partner
+            const p1 = rgba32[end - x], o1 = (p1 >>> SIMD_ALPHA_SHIFT) & SIMD_ALPHA_MASK, m1 = packedLUT[o1 + LUT_IDX_WEIGHT];
+            const r1 = p1 & 0xff, g1 = (p1 >> 8) & 0xff, b1 = (p1 >> 16) & 0xff;
+            l1 = (r1 + g1 + b1) * m1 * INV_3 + packedLUT[o1 + LUT_IDX_BG_L];
+            pp1 = ((r1 + g1) * 0.5 - b1) * m1 + packedLUT[o1 + LUT_IDX_BG_P];
+            q1 = (r1 - g1) * m1 + packedLUT[o1 + LUT_IDX_BG_Q];
+            a1 = packedLUT[o1 + LUT_IDX_ALPHA];
+          }
+          const t = x * MAX_L_FREQ;
+          for (let cx = 0; cx < MAX_ALPHA_FREQ; cx++) {
+            const f = fxTable[t + cx], g = cx & 1 ? -f : f;
+            L[cx] += l0 * f + l1 * g;
+            A[cx] += a0 * f + a1 * g;
+            if (cx < MAX_CHROMA_FREQ) {
+              P[cx] += pp0 * f + pp1 * g;
+              Q[cx] += q0 * f + q1 * g;
+            }
+          }
+        }
+        for (let cx = 0; cx < MAX_ALPHA_FREQ; cx++) {
+          rowSumsL[cx * h + y] = L[cx];
+          rowSumsA[cx * h + y] = A[cx];
+        }
+        for (let cx = 0; cx < MAX_CHROMA_FREQ; cx++) {
+          rowSumsP[cx * h + y] = P[cx];
+          rowSumsQ[cx * h + y] = Q[cx];
+        }
+      }
+      if (__PROFILE__) this.encodeProfiler!.record("encodeHorizA");
     }
 
 
@@ -692,6 +749,28 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     }
     if (__PROFILE__) this.encodeProfiler!.record("encodeVertPQ");
 
+    let a_dc = 0,
+      a_scale = 0;
+    const a_ac: number[] = [];
+    if (hasAlpha) {
+      for (let cy = 0; cy < MAX_ALPHA_FREQ; cy++)
+        for (let cx = 0; cx < MAX_ALPHA_FREQ - cy; cx++) {
+          let f = 0;
+          for (let y = 0; y < h; y++) f += rowSumsA[cx * h + y] * fyTable[cy * h + y];
+          f /= numPixels;
+          if (cx || cy) {
+            a_ac.push(f);
+            if (f > a_scale) a_scale = f;
+            else if (-f > a_scale) a_scale = -f;
+          } else a_dc = f;
+        }
+      if (a_scale > 0) {
+        const iS = 0.5 / a_scale;
+        for (let i = 0; i < a_ac.length; i++) a_ac[i] = 0.5 + a_ac[i] * iS;
+      }
+      if (__PROFILE__) this.encodeProfiler!.record("encodeVertA");
+    }
+
     const isLandscape = w > h;
     // Pack the 24‑bit header: L‑DC, P‑DC, Q‑DC, L‑scale and alpha flag.
     // Bit positions are chosen to match the original ThumbHash specification.
@@ -702,20 +781,22 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
       (round(L_SCALE_MAX * l_scale) << H24_L_SCALE) |
       ((hasAlpha ? 1 : 0) << H24_HAS_ALPHA);
     const h16 =
-      (isLandscape ? ny_l : nx_l) |
+      (isLandscape ? ly : lx) |
       (round(PQ_SCALE_MAX * p_scale) << H16_P_SCALE) |
       (round(PQ_SCALE_MAX * q_scale) << H16_Q_SCALE) |
       ((isLandscape ? 1 : 0) << H16_IS_LANDSCAPE);
     const hash = [h24 & 255, (h24 >> 8) & 255, h24 >> 16, h16 & 255, h16 >> 8];
     const ac_start = hasAlpha ? 6 : 5;
     let ac_idx = 0;
-    if (hasAlpha) hash.push(round(ALPHA_MAX * avg_a / numPixels) | (round(ALPHA_MAX * 0) << 4));
+    if (hasAlpha) hash.push(round(ALPHA_MAX * a_dc) | (round(ALPHA_MAX * a_scale) << 4));
 
     for (let i = 0; i < l_ac.length; i++) hash[ac_start + (ac_idx >> 1)] |= round(ALPHA_MAX * l_ac[i]) << ((ac_idx++ & 1) << 2);
 
     for (let i = 0; i < p_ac.length; i++) hash[ac_start + (ac_idx >> 1)] |= round(ALPHA_MAX * p_ac[i]) << ((ac_idx++ & 1) << 2);
 
     for (let i = 0; i < q_ac.length; i++) hash[ac_start + (ac_idx >> 1)] |= round(ALPHA_MAX * q_ac[i]) << ((ac_idx++ & 1) << 2);
+
+    for (let i = 0; i < a_ac.length; i++) hash[ac_start + (ac_idx >> 1)] |= round(ALPHA_MAX * a_ac[i]) << ((ac_idx++ & 1) << 2);
 
     if (__PROFILE__) this.encodeProfiler!.record("packing");
     return new Uint8Array(hash);
@@ -734,7 +815,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     if (__PROFILE__) this.decodeProfiler!.start();
     const h24 = hash[0] | (hash[1] << 8) | (hash[2] << 16),
       h16 = hash[3] | (hash[4] << 8);
-    const LB = (h24 & (L_DC_MAX | 0)) * DEC_L_DC_PRESCALE,
+    const LB = (h24 & (L_DC_MAX | 0)) * DEC_L_DC_PRESCALE + DEC_TRUNC_BIAS,
       PB = (((h24 >> H24_P_DC) & (L_DC_MAX | 0)) * DEC_PQ_DC_NORM - 1.0) * DEC_PQ_BASE_VAL,
       QB = (((h24 >> H24_Q_DC) & (L_DC_MAX | 0)) * DEC_PQ_DC_NORM - 1.0) * DEC_Q_BASE_VAL;
     const lS = ((h24 >> H24_L_SCALE) & (L_SCALE_MAX | 0)) * DEC_L_AC_PRESCALE,
@@ -742,9 +823,12 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
       pS = ((h16 >> H16_P_SCALE) & (PQ_SCALE_MAX | 0)) * DEC_P_AC_PRESCALE,
       qS = ((h16 >> H16_Q_SCALE) & (PQ_SCALE_MAX | 0)) * DEC_Q_AC_PRESCALE;
     const isL = (h16 >> H16_IS_LANDSCAPE) & 1,
-      lx = max(3, isL ? (hasA ? MAX_ALPHA_FREQ : MAX_L_FREQ) : h16 & 7),
-      ly = max(3, isL ? h16 & 7 : hasA ? MAX_ALPHA_FREQ : MAX_L_FREQ);
-    const AB = hasA ? (hash[5] & (ALPHA_MAX | 0)) * DEC_A_PRESCALE : 255.0,
+      rawLx = isL ? (hasA ? MAX_ALPHA_FREQ : MAX_L_FREQ) : h16 & 7,
+      rawLy = isL ? h16 & 7 : hasA ? MAX_ALPHA_FREQ : MAX_L_FREQ,
+      lx = max(3, rawLx),
+      ly = max(3, rawLy),
+      ratio = rawLx / rawLy; // aspect ratio uses the unclamped counts
+    const AB = hasA ? (hash[5] & (ALPHA_MAX | 0)) * DEC_A_PRESCALE + DEC_TRUNC_BIAS : 255.0,
       aS = hasA ? (hash[5] >> 4) * DEC_A_PRESCALE : 0;
 
     let aci = 0,
@@ -754,23 +838,27 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
       for (let cx = cy ? 0 : 1; cx * ly < lx * (ly - cy); cx++)
         dLAc[len++] = (((hash[acs + (aci >> 1)] >> ((aci++ & 1) << 2)) & (ALPHA_MAX | 0)) * DEC_AC_INPUT_NORM - 1.0) * lS;
 
-    aci = 0;
-    len = 0;
+    len = 0; // `aci` keeps running: the channels share one nibble stream
     for (let cy = 0; cy < 3; cy++)
       for (let cx = cy ? 0 : 1; cx < 3 - cy; cx++)
         dPAc[len++] = (((hash[acs + (aci >> 1)] >> ((aci++ & 1) << 2)) & (ALPHA_MAX | 0)) * DEC_AC_INPUT_NORM - 1.0) * pS;
 
-    aci = 0;
-    len = 0;
+    len = 0; // `aci` keeps running: the channels share one nibble stream
     for (let cy = 0; cy < 3; cy++)
       for (let cx = cy ? 0 : 1; cx < 3 - cy; cx++)
         dQAc[len++] = (((hash[acs + (aci >> 1)] >> ((aci++ & 1) << 2)) & (ALPHA_MAX | 0)) * DEC_AC_INPUT_NORM - 1.0) * qS;
 
+    if (hasA) {
+      len = 0;
+      for (let cy = 0; cy < MAX_ALPHA_FREQ; cy++)
+        for (let cx = cy ? 0 : 1; cx < MAX_ALPHA_FREQ - cy; cx++)
+          dAAc[len++] = (((hash[acs + (aci >> 1)] >> ((aci++ & 1) << 2)) & (ALPHA_MAX | 0)) * DEC_AC_INPUT_NORM - 1.0) * aS;
+    }
 
     if (__PROFILE__) this.decodeProfiler!.record("header");
 
-    const w = round(lx / ly > 1 ? MAX_DECODE_DIM : MAX_DECODE_DIM * (lx / ly)),
-      h = round(lx / ly > 1 ? MAX_DECODE_DIM / (lx / ly) : MAX_DECODE_DIM);
+    const w = round(ratio > 1 ? MAX_DECODE_DIM : MAX_DECODE_DIM * ratio),
+      h = round(ratio > 1 ? MAX_DECODE_DIM / ratio : MAX_DECODE_DIM);
     const w1 = w * 1,
       w2 = w * 2,
       w3 = w * 3,
@@ -1212,7 +1300,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
 
     if (ly === 3) {
       for (let y = 0; y < halfH; y++) {
-        const f0 = dFy[h + y];
+        const f0 = dFy[y];
         const f1 = dFy[1 * h + y];
         const f2 = dFy[2 * h + y];
         let it = y * w * RGBA_CHANNELS, ib = (h - 1 - y) * w * RGBA_CHANNELS;
@@ -1238,7 +1326,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     }
     else if (ly === 4) {
       for (let y = 0; y < halfH; y++) {
-        const f0 = dFy[h + y];
+        const f0 = dFy[y];
         const f1 = dFy[1 * h + y];
         const f2 = dFy[2 * h + y];
         const f3 = dFy[3 * h + y];
@@ -1265,7 +1353,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     }
     else if (ly === 5) {
       for (let y = 0; y < halfH; y++) {
-        const f0 = dFy[h + y];
+        const f0 = dFy[y];
         const f1 = dFy[1 * h + y];
         const f2 = dFy[2 * h + y];
         const f3 = dFy[3 * h + y];
@@ -1293,7 +1381,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     }
     else if (ly === 6) {
       for (let y = 0; y < halfH; y++) {
-        const f0 = dFy[h + y];
+        const f0 = dFy[y];
         const f1 = dFy[1 * h + y];
         const f2 = dFy[2 * h + y];
         const f3 = dFy[3 * h + y];
@@ -1322,7 +1410,7 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     }
     else  {
       for (let y = 0; y < halfH; y++) {
-        const f0 = dFy[h + y];
+        const f0 = dFy[y];
         const f1 = dFy[1 * h + y];
         const f2 = dFy[2 * h + y];
         const f3 = dFy[3 * h + y];
@@ -1412,6 +1500,17 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
           rgba[it + 2] = l - (p + p);
           rgba[it + 3] = AB;
         }
+      }
+    }
+
+    // Alpha varies per pixel only when the hash carries an alpha channel.
+    if (hasA) {
+      for (let y = 0, i = 3; y < h; y++) {
+        const c = [AB, 0, 0, 0, 0]; // row coefficients: vertical transform of the alpha terms
+        for (let cy = 0, j = 0; cy < MAX_ALPHA_FREQ; cy++)
+          for (let cx = cy ? 0 : 1; cx < MAX_ALPHA_FREQ - cy; cx++) c[cx] += dAAc[j++] * dFy[cy * h + y];
+        for (let x = 0; x < w; x++, i += RGBA_CHANNELS)
+          rgba[i] = c[0] + c[1] * dFx[w + x] + c[2] * dFx[2 * w + x] + c[3] * dFx[3 * w + x] + c[4] * dFx[4 * w + x];
       }
     }
 

@@ -214,8 +214,11 @@ export class ThumbHashOriginal implements IThumbHashStrategy {
         let p_scale = ((header16 >> 3) & 63) / 63,
             q_scale = ((header16 >> 9) & 63) / 63,
             isLandscape = header16 >> 15;
-        let lx = max(3, isLandscape ? (hasAlpha ? 5 : 7) : header16 & 7),
-            ly = max(3, isLandscape ? header16 & 7 : hasAlpha ? 5 : 7);
+        // The aspect ratio uses the raw counts; the transform uses at least 3 per axis.
+        let rawLx = isLandscape ? (hasAlpha ? 5 : 7) : header16 & 7,
+            rawLy = isLandscape ? header16 & 7 : hasAlpha ? 5 : 7,
+            lx = max(3, rawLx),
+            ly = max(3, rawLy);
         let a_dc = hasAlpha ? (hash[5] & 15) / 15 : 1,
             a_scale = (hash[5] >> 4) / 15;
         let ac_start = hasAlpha ? 6 : 5,
@@ -247,7 +250,7 @@ export class ThumbHashOriginal implements IThumbHashStrategy {
             p_ac = decodeChannel(3, 3, p_scale * 1.25),
             q_ac = decodeChannel(3, 3, q_scale * 1.25),
             a_ac = hasAlpha ? decodeChannel(5, 5, a_scale) : [];
-        let ratio = lx / ly,
+        let ratio = rawLx / rawLy,
             w = round(ratio > 1 ? 32 : 32 * ratio),
             h = round(ratio > 1 ? 32 / ratio : 32);
         let rgba = new Uint8Array(w * h * 4),
@@ -273,18 +276,18 @@ export class ThumbHashOriginal implements IThumbHashStrategy {
                         cx * ly < lx * (ly - cy);
                         cx++, j++
                     )
-                        l += l_ac[j] * fx[cx] * fy[cy];
+                        l += l_ac[j] * fx[cx] * fy[cy] * 2;
                 // Accumulate AC contributions for the P and Q chroma channels.
                 for (let cy = 0, j = 0; cy < 3; cy++)
                     for (let cx = cy ? 0 : 1; cx < 3 - cy; cx++, j++) {
-                        let f = fx[cx] * fy[cy];
+                        let f = fx[cx] * fy[cy] * 2;
                         p += p_ac[j] * f;
                         q += q_ac[j] * f;
                     }
                 if (hasAlpha)
                     for (let cy = 0, j = 0; cy < 5; cy++)
                         for (let cx = cy ? 0 : 1; cx < 5 - cy; cx++, j++)
-                            a += a_ac[j] * fx[cx] * fy[cy];
+                            a += a_ac[j] * fx[cx] * fy[cy] * 2;
                 // Convert LPQ back to RGB. The formula inverts the encoding transform:
                 //   L = (R+G+B)/3,  P = (R+G)/2 - B,  Q = R - G
                 let b = l - (2 / 3) * p,

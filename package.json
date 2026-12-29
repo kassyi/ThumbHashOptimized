@@ -13,7 +13,8 @@
         "prebuild": "npm run generate",
         "build": "webpack --mode production && tsc --emitDeclarationOnly",
         "dev": "webpack serve --mode development",
-        "test": "echo \"Error: no test specified\" && exit 1"
+        "pretest": "npm run generate",
+        "test": "tsx --test test/compat.test.ts"
     },
     "keywords": [],
     "author": "kassyi",
@@ -22,6 +23,7 @@
         "@types/ejs": "^3.1.5",
         "ejs": "^5.0.1",
         "html-webpack-plugin": "^5.6.6",
+        "thumbhash": "^0.1.1",
         "ts-loader": "^9.5.7",
         "tsx": "^4.21.0",
         "typescript": "^6.0.2",

@@ -252,9 +252,9 @@ export class BenchUI {
                 "text-[10px] font-bold text-emerald-900 bg-emerald-400 px-4 py-1 rounded-full shadow-lg";
         } else {
             this.verifyBadge.textContent =
-                "Data Integrity: Passed (Visually Identical, Float Delta Detected) ⚠️";
+                "Data Integrity: FAILED (Hash Mismatch) ❌";
             this.verifyBadge.className =
-                "text-[10px] font-bold text-yellow-900 bg-yellow-400 px-4 py-1 rounded-full shadow-lg";
+                "text-[10px] font-bold text-red-900 bg-red-400 px-4 py-1 rounded-full shadow-lg";
         }
         this.verifyBadge.classList.remove("hidden");
 

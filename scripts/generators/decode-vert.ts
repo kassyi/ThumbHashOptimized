@@ -12,7 +12,7 @@ export class DecodeVertGenerator {
 
             let fVars = [];
             for (let i = 0; i < _ly; i++)
-                fVars.push(`const f${i} = dFy[${i ? i + " * " : ""}h + y];`);
+                fVars.push(`const f${i} = dFy[${i ? i + " * h + " : ""}y];`);
 
             out += /*ts*/ `
         ${fVars.join("\n        ")}
