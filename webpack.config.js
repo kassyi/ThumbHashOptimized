@@ -46,9 +46,13 @@ const appConfig = {
 const libConfig = {
     ...baseConfig,
     name: "lib",
-    entry: "./src/generated/thumbhash-optimized.ts",
+    entry: {
+        "thumbhash-optimized": "./src/generated/thumbhash-optimized.ts",
+        "thumbhash-fast": "./src/thumbhash-fast.ts",
+        "thumbhash-simd": "./src/thumbhash-simd.ts",
+    },
     output: {
-        filename: "thumbhash-optimized.js",
+        filename: "[name].js",
         path: path.resolve(__dirname, "dist"),
         library: {
             type: "module",
