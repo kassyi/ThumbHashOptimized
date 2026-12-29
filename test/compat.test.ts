@@ -1,6 +1,7 @@
 /** Compares every implementation in this repo with the official `thumbhash` package. */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import * as reference from "thumbhash";
 
 // Normally injected by webpack's DefinePlugin; must be set before the modules load.
@@ -31,8 +32,10 @@ const sizes = [[100, 100], [99, 99], [100, 75], [75, 100], [51, 90], [100, 25], 
 
 const { ThumbHashOptimized } = await import("../src/generated/thumbhash-optimized");
 const { ThumbHashOriginal } = await import("../src/thumbhash-original");
+const fast = await import("../src/thumbhash-fast");
+const simd = await import("../src/thumbhash-simd");
 
-for (const [name, impl] of [["optimized", new ThumbHashOptimized()], ["original", new ThumbHashOriginal()]] as const) {
+for (const [name, impl] of [["optimized", new ThumbHashOptimized()], ["original", new ThumbHashOriginal()], ["fast", fast], ["simd", simd]] as const) {
     for (const alpha of ["opaque", "noise", "gradient"] as const)
         test(`${name}: ${alpha} images match the reference`, () => {
             for (const [w, h] of sizes)
@@ -59,3 +62,37 @@ test("optimized: unaligned input works", () => {
 test("optimized: images over 100px are rejected", () => {
     assert.throws(() => new ThumbHashOptimized().rgbaToThumbHash(101, 10, new Uint8Array(101 * 10 * 4)));
 });
+
+test("simd: the embedded kernel is valid WebAssembly", () => {
+    // Without this, a broken kernel would go unnoticed: the module falls back to plain JS.
+    const source = readFileSync(new URL("../src/thumbhash-simd.ts", import.meta.url), "utf8");
+    const base64 = /const WASM = "([^"]+)"/.exec(source)![1];
+    assert.ok(WebAssembly.validate(Buffer.from(base64, "base64")));
+});
+
+test("fast and simd return the same hash, also for flat and mirrored images", () => {
+    for (let k = 0; k < 1000; k++) {
+        const w = 1 + ((k * 7) % 100), h = 1 + ((k * 13) % 100), px = new Uint8Array(w * h * 4);
+        for (let y = 0, i = 0; y < h; y++)
+            for (let x = 0; x < w; x++, i += 4) {
+                const v = [200, Math.abs(2 * x - w + 1) * 2, (x & 1) * 255, (y * 255) / h][k % 4];
+                px[i] = v;
+                px[i + 1] = v >> (k & 1);
+                px[i + 2] = v * 3;
+                px[i + 3] = k % 3 ? 255 : x + y;
+            }
+        assert.deepEqual([...simd.rgbaToThumbHash(w, h, px)], [...fast.rgbaToThumbHash(w, h, px)], `${w}x${h} #${k}`);
+    }
+});
+
+for (const [name, impl] of [["fast", fast], ["simd", simd]] as const)
+    test(`${name}: unaligned input, size limit and output buffer reuse`, () => {
+        const px = image(40, 30, "gradient", false), buf = new Uint8Array(px.length + 1);
+        buf.set(px, 1);
+        const hash = impl.rgbaToThumbHash(40, 30, buf.subarray(1));
+        assert.deepEqual([...hash], [...reference.rgbaToThumbHash(40, 30, px)]);
+        assert.throws(() => impl.rgbaToThumbHash(101, 10, new Uint8Array(101 * 10 * 4)));
+        const expected = impl.thumbHashToRGBA(hash).rgba, into = new Uint8ClampedArray(expected.length + 4).fill(7);
+        assert.equal(impl.thumbHashToRGBA(hash, into).rgba, into);
+        assert.deepEqual([...into], [...expected, 7, 7, 7, 7]);
+    });

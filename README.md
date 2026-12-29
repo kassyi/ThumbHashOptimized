@@ -43,12 +43,34 @@ To achieve maximum performance (particularly for loop unrolling and pre-computed
 
 This architecture allows the source code to remain maintainable while the final artifact is a highly-tuned, hard-coded implementation that maximizes throughput.
 
+## Function-based Builds
+
+Two further implementations return the same hashes as the [`thumbhash`](https://www.npmjs.com/package/thumbhash) package. They differ only where a value lies exactly on a rounding boundary, as in flat or symmetric images.
+
+| Module                       | Description                                                                       |
+| :--------------------------- | :-------------------------------------------------------------------------------- |
+| `dist/thumbhash-fast.js`     | Plain JavaScript, one pass over the pixels                                        |
+| `dist/thumbhash-simd.js`     | WebAssembly SIMD (6.7 KB kernel, embedded); falls back to the plain JavaScript one |
+
+```ts
+import { rgbaToThumbHash, thumbHashToRGBA } from "thumbhash-optimized/dist/thumbhash-simd.js";
+
+const hash = rgbaToThumbHash(w, h, rgba); // up to 100x100
+const image = thumbHashToRGBA(hash);
+thumbHashToRGBA(hash, buffer); // optional: decode into an existing buffer (w * h * 4 bytes)
+```
+
+After editing `src/wasm/thumbhash-kernel.c`, run `npm run build:kernel` (needs clang and wasm-ld).
+
 ## Project Structure
 
 ```text
 src/
 ├── templates/          # EJS templates for code generation
 ├── generated/          # Auto-generated optimized implementation
+├── wasm/               # C source of the SIMD kernel
+├── thumbhash-fast.ts    # Plain JavaScript implementation
+├── thumbhash-simd.ts    # WebAssembly SIMD implementation
 ├── thumbhash-original.ts # Baseline original implementation
 ├── thumbhash-strategy.ts # Common interface for benchmarking
 ├── profiler.ts          # Execution time measurement for specific stages
@@ -69,6 +91,14 @@ Start the development server with Hot Module Replacement (HMR):
 ```bash
 npm install
 npm run dev
+```
+
+### Test
+
+Compare every implementation with the official `thumbhash` package:
+
+```bash
+npm test
 ```
 
 ### Build
