@@ -45,11 +45,11 @@ This architecture allows the source code to remain maintainable while the final 
 
 ## Function-based Builds
 
-Two further implementations return the same hashes as the [`thumbhash`](https://www.npmjs.com/package/thumbhash) package. They differ only where a value lies exactly on a rounding boundary, as in flat or symmetric images.
+Two further implementations return the same hashes as the [`thumbhash`](https://www.npmjs.com/package/thumbhash) package. They differ only where a value lies exactly on a rounding boundary, as in flat or symmetric images. Decoded pixels are within ±1 per channel of that package.
 
 | Module                       | Description                                                                       |
 | :--------------------------- | :-------------------------------------------------------------------------------- |
-| `dist/thumbhash-fast.js`     | Plain JavaScript, one pass over the pixels                                        |
+| `dist/thumbhash-fast.js`     | Plain JavaScript; one pass over opaque color images                                        |
 | `dist/thumbhash-simd.js`     | WebAssembly SIMD (6.7 KB kernel, embedded); falls back to the plain JavaScript one |
 
 ```ts
@@ -60,7 +60,7 @@ const image = thumbHashToRGBA(hash);
 thumbHashToRGBA(hash, buffer); // optional: decode into an existing buffer (w * h * 4 bytes)
 ```
 
-After editing `src/wasm/thumbhash-kernel.c`, run `npm run build:kernel` (needs clang and wasm-ld).
+After editing `src/wasm/thumbhash-kernel.c`, run `npm run build:kernel` (needs clang and wasm-ld) and commit the updated `src/thumbhash-simd.ts`. `npm test` fails if the embedded kernel was built from a different source.
 
 ## Project Structure
 

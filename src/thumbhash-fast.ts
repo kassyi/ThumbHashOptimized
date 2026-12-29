@@ -2,9 +2,11 @@
  * ThumbHash – fast encoder/decoder, output-compatible with the reference `thumbhash` package.
  *
  * Encoder
- *  - One pass over the pixels. There is no separate "is it opaque?" scan and no average pass:
+ *  - One pass over the pixels in the usual case. There is no separate "is it opaque?" scan and no average pass:
  *    opacity is AND-accumulated while encoding, and the average is only needed for alpha images,
  *    where it falls out of the DC terms (see the alpha branch of `finish`).
+ *    Pixels are read again in two cases: the transform restarts at the first row with transparency,
+ *    and an image whose P or Q sums to exactly zero (e.g. grey) gets a check for all-zero chroma.
  *  - P and Q are linear in (S = R+G+B, B, G):  2P = S − 3B,  Q = S − B − 2G.
  *    So S is transformed at 7 frequencies, B and G at 3, and P/Q are derived afterwards.
  *    Pixel sums stay exact integers until they meet a cosine.
@@ -47,6 +49,17 @@ const rows = new Float64Array(MAX_DIM * STRIDE);
 const nib = new Uint8Array(64);
 let nNib = 0;
 const acTmp = new Float64Array(32);
+
+/** @internal The views below are built on `rgba.buffer`, so a short `rgba` would read whatever lies behind it. */
+export function checkInput(w: number, h: number, rgba: Uint8Array | Uint8ClampedArray): void {
+    if (w > MAX_DIM || h > MAX_DIM) throw new Error(`${w}x${h} doesn't fit in ${MAX_DIM}x${MAX_DIM}`);
+    if (rgba.byteLength < w * h * 4) throw new RangeError(`${w}x${h} needs ${w * h * 4} bytes of RGBA data, got ${rgba.byteLength}`);
+}
+
+/** @internal Same for the decoder: never write past the view the caller passed. */
+export function checkOutput(into: Uint8Array | Uint8ClampedArray, n: number): void {
+    if (into.byteLength < n) throw new RangeError(`the output buffer needs ${n} bytes, got ${into.byteLength}`);
+}
 
 let scratch: Uint32Array | undefined;
 function asPixels(rgba: Uint8Array | Uint8ClampedArray, n: number): Uint32Array {
@@ -295,7 +308,7 @@ function toPQ(px: Uint32Array, n: number): void {
 }
 
 export function rgbaToThumbHash(w: number, h: number, rgba: Uint8Array | Uint8ClampedArray): Uint8Array {
-    if (w > MAX_DIM || h > MAX_DIM) throw new Error(`${w}x${h} doesn't fit in ${MAX_DIM}x${MAX_DIM}`);
+    checkInput(w, h, rgba);
     const n = w * h, px = asPixels(rgba, n), m = max(w, h);
     const hasAlpha = !rowsOpaque(px, w, h);
     if (hasAlpha) {
@@ -354,13 +367,16 @@ export function parse(hash: Uint8Array, bias: number): number {
 }
 
 /**
- * Decodes a hash to RGBA pixels. Pass `into` (at least w·h·4 bytes, e.g. `imageData.data`) to reuse a
+ * Decodes a hash to RGBA pixels, within ±1 per channel of the reference. Pass `into` (at least w·h·4 bytes, e.g. `imageData.data`) to reuse a
  * buffer: allocating the result costs about as much as computing it.
  */
-export function thumbHashToRGBA<T extends Uint8Array | Uint8ClampedArray = Uint8Array>(hash: Uint8Array, into?: T): { w: number; h: number; rgba: T } {
+export function thumbHashToRGBA(hash: Uint8Array): { w: number; h: number; rgba: Uint8Array };
+export function thumbHashToRGBA<T extends Uint8Array | Uint8ClampedArray>(hash: Uint8Array, into: T): { w: number; h: number; rgba: T };
+export function thumbHashToRGBA(hash: Uint8Array, into?: Uint8Array | Uint8ClampedArray): { w: number; h: number; rgba: Uint8Array | Uint8ClampedArray } {
     // Uint8ClampedArray rounds; the reference truncates. Bias the DC so that both agree.
     const d = parse(hash, -0.5 + 1e-9), w = d & 255, h = d >> 8, n = w * h * 4;
     const X = cosTable(w), Y = cosTable(h), hw = (w + 1) >> 1, hasAlpha = hash[2] >> 7;
+    if (into) checkOutput(into, n);
     const out = into ? new Uint8ClampedArray(into.buffer, into.byteOffset, n) : new Uint8ClampedArray(n);
     for (let y = 0; y < h; y++) {
         const v = y * LF, f1 = Y[v + 1], f2 = Y[v + 2], f3 = Y[v + 3], f4 = Y[v + 4], f5 = Y[v + 5], f6 = Y[v + 6];
@@ -395,5 +411,5 @@ export function thumbHashToRGBA<T extends Uint8Array | Uint8ClampedArray = Uint8
             }
         }
     }
-    return { w, h, rgba: (into ?? new Uint8Array(out.buffer)) as T };
+    return { w, h, rgba: (into ?? new Uint8Array(out.buffer)) };
 }

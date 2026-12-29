@@ -203,6 +203,9 @@ export class ThumbHashOptimized implements IThumbHashStrategy {
     // The working buffers are sized for MAX_IMG_DIM; larger input would silently corrupt the hash.
     if (w > MAX_IMG_DIM || h > MAX_IMG_DIM) throw new Error(`${w}x${h} doesn't fit in ${MAX_IMG_DIM}x${MAX_IMG_DIM}`);
     const numPixels = w * h;
+    // The pixel view is built on rgba.buffer, so a short rgba would read whatever lies behind it.
+    if (rgba.byteLength < numPixels * RGBA_CHANNELS)
+      throw new RangeError(`${w}x${h} needs ${numPixels * RGBA_CHANNELS} bytes of RGBA data, got ${rgba.byteLength}`);
     let hasAlpha = false;
     for (let i = 3, len = numPixels * RGBA_CHANNELS; i < len; i += RGBA_CHANNELS)
       if (rgba[i] < 255) {

@@ -1,11 +1,24 @@
 /** Compares every implementation in this repo with the official `thumbhash` package. */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as reference from "thumbhash";
 
 // Normally injected by webpack's DefinePlugin; must be set before the modules load.
 (globalThis as any).__PROFILE__ = false;
+
+// Count calls into the WASM kernel; simd creates its instance on first use.
+const kernelCalls: Record<string, number> = {};
+const RealInstance = WebAssembly.Instance;
+(WebAssembly as any).Instance = function (module: WebAssembly.Module) {
+    const exports: Record<string, any> = { ...new RealInstance(module).exports };
+    for (const name of ["scan", "opaque", "alpha", "decode"]) {
+        const f = exports[name];
+        exports[name] = (...args: number[]) => { kernelCalls[name]++; return f(...args); };
+    }
+    return { exports };
+};
 
 let seed = 1;
 const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
@@ -32,6 +45,7 @@ const sizes = [[100, 100], [99, 99], [100, 75], [75, 100], [51, 90], [100, 25], 
 
 const { ThumbHashOptimized } = await import("../src/generated/thumbhash-optimized");
 const { ThumbHashOriginal } = await import("../src/thumbhash-original");
+const sourceEntry = await import("../src/thumbhash-optimized");
 const fast = await import("../src/thumbhash-fast");
 const simd = await import("../src/thumbhash-simd");
 
@@ -63,12 +77,51 @@ test("optimized: images over 100px are rejected", () => {
     assert.throws(() => new ThumbHashOptimized().rgbaToThumbHash(101, 10, new Uint8Array(101 * 10 * 4)));
 });
 
-test("simd: the embedded kernel is valid WebAssembly", () => {
+test("simd: calls really reach the kernel", () => {
     // Without this, a broken kernel would go unnoticed: the module falls back to plain JS.
-    const source = readFileSync(new URL("../src/thumbhash-simd.ts", import.meta.url), "utf8");
-    const base64 = /const WASM = "([^"]+)"/.exec(source)![1];
-    assert.ok(WebAssembly.validate(Buffer.from(base64, "base64")));
+    for (const name of ["scan", "opaque", "alpha", "decode"]) kernelCalls[name] = 0;
+    simd.thumbHashToRGBA(simd.rgbaToThumbHash(40, 30, image(40, 30, "opaque", false)));
+    simd.rgbaToThumbHash(40, 30, image(40, 30, "noise", false));
+    assert.deepEqual(kernelCalls, { scan: 2, opaque: 1, alpha: 1, decode: 1 });
 });
+
+test("simd: the embedded kernel was built from the current C source", () => {
+    const source = readFileSync(new URL("../src/wasm/thumbhash-kernel.c", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    assert.equal(simd.KERNEL_SOURCE_SHA256, createHash("sha256").update(source).digest("hex"), "run `npm run build:kernel`");
+});
+
+test("simd: decodes flat colours within 1 of the plain JS path", () => {
+    for (const color of [[121, 121, 85], [0, 0, 0], [255, 255, 255], [17, 200, 93]]) {
+        const px = new Uint8Array(32 * 32 * 4).map((_, i) => (i % 4 === 3 ? 255 : color[i % 4]));
+        const hash = fast.rgbaToThumbHash(32, 32, px), a = fast.thumbHashToRGBA(hash).rgba, b = simd.thumbHashToRGBA(hash).rgba;
+        assert.ok(a.every((v, i) => Math.abs(v - b[i]) <= 1), String(color));
+    }
+});
+
+test("src/thumbhash-optimized (imported by other projects) is the fixed implementation", () => {
+    assert.equal(sourceEntry.ThumbHashOptimized, ThumbHashOptimized);
+});
+
+for (const [name, impl] of [["optimized", new ThumbHashOptimized()], ["fast", fast], ["simd", simd]] as const)
+    test(`${name}: a view that is too short is rejected, whatever lies behind it`, () => {
+        for (const offset of [0, 1, 4]) {
+            const buf = new Uint8Array(5000).fill(200);
+            assert.throws(() => impl.rgbaToThumbHash(30, 30, buf.subarray(offset, offset + 30 * 30 * 4 - 1)), RangeError);
+        }
+    });
+
+for (const [name, impl] of [["fast", fast], ["simd", simd]] as const)
+    test(`${name}: an output view that is too short is rejected and nothing is written`, () => {
+        const hash = impl.rgbaToThumbHash(32, 32, image(32, 32, "opaque", false)), buf = new Uint8Array(5000).fill(7);
+        assert.throws(() => impl.thumbHashToRGBA(hash, buf.subarray(0, 100)), RangeError);
+        assert.ok(buf.every((v) => v === 7));
+        // Types: the array type follows `into`; it cannot be chosen without one.
+        const plain: Uint8Array = impl.thumbHashToRGBA(hash).rgba;
+        const clamped: Uint8ClampedArray = impl.thumbHashToRGBA(hash, new Uint8ClampedArray(4096)).rgba;
+        assert.ok(plain instanceof Uint8Array && clamped instanceof Uint8ClampedArray);
+        // @ts-expect-error no destination, so no subtype
+        impl.thumbHashToRGBA<Buffer>(hash);
+    });
 
 test("fast and simd return the same hash, also for flat and mirrored images", () => {
     for (let k = 0; k < 1000; k++) {
